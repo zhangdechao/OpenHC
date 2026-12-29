@@ -1,12 +1,17 @@
 package io.github.gcbond.openhc.connection
 
+import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Point
+import android.hardware.display.DisplayManager
 import android.hardware.usb.UsbManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import io.github.gcbond.openhc.AppIntents
 import io.github.gcbond.openhc.IdentityLoader
@@ -15,6 +20,7 @@ import io.github.gcbond.openhc.audio.MicInput
 import io.github.gcbond.openhc.audio.MicPermission
 import io.github.gcbond.openhc.core.auth.AuthFailure
 import io.github.gcbond.openhc.core.common.identity.IdentityAssets
+import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamListener
 import io.github.gcbond.openhc.core.hisight.AccessUnit
 import io.github.gcbond.openhc.core.hisight.AccessUnitSink
 import io.github.gcbond.openhc.core.hisight.HiSightInput
@@ -26,11 +32,6 @@ import io.github.gcbond.openhc.core.session.SessionEvent
 import io.github.gcbond.openhc.core.session.SessionOutput
 import io.github.gcbond.openhc.core.session.SocketRunner
 import io.github.gcbond.openhc.core.session.VideoParameters
-import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamListener
-import io.github.gcbond.openhc.relay.RelayServer
-import io.github.gcbond.openhc.relay.RemoteAudioSink
-import io.github.gcbond.openhc.relay.RemoteVideoSink
-import io.github.gcbond.openhc.settings.RelayPreferences
 import io.github.gcbond.openhc.connection.stack.UsbSocketRunner
 import io.github.gcbond.openhc.input.MediaKeys
 import io.github.gcbond.openhc.platform.log.Log
@@ -40,26 +41,26 @@ import io.github.gcbond.openhc.platform.net.VpnConsent
 import io.github.gcbond.openhc.platform.usb.PhoneUsbMode
 import io.github.gcbond.openhc.platform.usb.UsbDescriber
 import io.github.gcbond.openhc.platform.usb.UsbStage
+import io.github.gcbond.openhc.platform.usb.WiredEndReason
 import io.github.gcbond.openhc.platform.usb.WiredNetwork
 import io.github.gcbond.openhc.platform.usb.WiredSession
-import io.github.gcbond.openhc.platform.usb.WiredEndReason
 import io.github.gcbond.openhc.platform.usb.WiredSessionConfig
 import io.github.gcbond.openhc.platform.usb.WiredState
 import io.github.gcbond.openhc.platform.usb.WiredTimeouts
+import io.github.gcbond.openhc.relay.RelayServer
+import io.github.gcbond.openhc.relay.RemoteAudioSink
+import io.github.gcbond.openhc.relay.RemoteVideoSink
 import io.github.gcbond.openhc.settings.AppSettings
 import io.github.gcbond.openhc.settings.AudioPreferences
 import io.github.gcbond.openhc.settings.ClarityPreferences
 import io.github.gcbond.openhc.settings.MediaKeyPreferences
+import io.github.gcbond.openhc.settings.RelayPreferences
 import io.github.gcbond.openhc.settings.VideoPreferences
 import io.github.gcbond.openhc.settings.WiredNetworkPreferences
 import io.github.gcbond.openhc.settings.WiredRoute
 import io.github.gcbond.openhc.settings.WiredRoutePolicy
 import io.github.gcbond.openhc.trust.FileTrustStore
 import io.github.gcbond.openhc.trust.TrustStoreCorruptException
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import java.io.File
 import java.io.IOException
 import java.net.Inet4Address
@@ -68,6 +69,10 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 /**
  * 有线投屏的总调度：一次连接从开始到收尾、拔线重插的闸门、界面状态。进程内唯一（应用对象持有），
@@ -104,8 +109,33 @@ class ConnectionController(context: Context) {
     private val handler = Handler(worker.looper)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val usbManager = app.getSystemService(Context.USB_SERVICE) as? UsbManager
+
     /** 信任库目录：不参与备份的应用私有目录。第一次取会建目录，所以留到调度线程上用到时再取。 */
     private val trustDir by lazy { File(app.noBackupFilesDir, TRUST_DIR) }
+
+    private val configCallbacks = object : ComponentCallbacks {
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            checkOrientationChange()
+        }
+
+        override fun onLowMemory() = Unit
+    }
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            checkOrientationChange()
+        }
+    }
+
+    init {
+        app.registerComponentCallbacks(configCallbacks)
+        (app.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)?.registerDisplayListener(
+            displayListener,
+            handler,
+        )
+    }
 
     private val mutableState = MutableStateFlow(ConnectionUiState())
 
@@ -355,7 +385,12 @@ class ConnectionController(context: Context) {
         val bluetooth = DeviceInfo.bluetoothChoice(app, settings.manualBluetoothAddress)
         val fullScreen = settings.fullScreen
         val display = try {
-            DisplayPlan.resolve(DisplayArea.screenFor(app, fullScreen), ResolutionChoice.Auto, settings.fps, settings.uiScalePercent)
+            DisplayPlan.resolve(
+                DisplayArea.screenFor(app, fullScreen),
+                ResolutionChoice.Auto,
+                settings.fps,
+                settings.uiScalePercent,
+            )
         } catch (e: IllegalArgumentException) {
             return block(Notice.StartFailed("屏幕参数不对：${e.message}"))
         }
@@ -545,6 +580,9 @@ class ConnectionController(context: Context) {
         var wiredEnded = false
         var replugRequired = false
 
+        /** 方向变化触发的内部重连：跳过拔线等待，直接重开。 */
+        var orientationRestart = false
+
         /** 有线会话走到过「发 carInfo」或之后的状态：可能已经用掉了这次插入（有线会话没按时报结束时据此判断要不要拔线重插）。 */
         var carInfoMaybeSent = false
         var touchNegotiated = false
@@ -588,7 +626,11 @@ class ConnectionController(context: Context) {
 
     /** 会话事件，在协议线程上。 */
     private fun onProtocolEvent(current: Attempt, event: SessionEvent) {
-        if (event is SessionEvent.Diagnostic) Log.d(TAG_SESSION, "[${current.id}] $event") else Log.i(TAG_SESSION, "[${current.id}] $event")
+        if (event is SessionEvent.Diagnostic) {
+            Log.d(TAG_SESSION, "[${current.id}] $event")
+        } else {
+            Log.i(TAG_SESSION, "[${current.id}] $event")
+        }
         when (event) {
             // 在协议线程上同步建好解码器：之后的帧也在这个线程上送，保证第一帧到时解码器已经接上。
             is SessionEvent.VideoNegotiated -> prepareDecoder(current, event.video)
@@ -856,12 +898,14 @@ class ConnectionController(context: Context) {
         val authNotTrusted = (cause as? EndCause.Session)?.reason.let {
             it is EndReason.AuthFailed && it.failure === AuthFailure.NotTrusted
         }
-        val keepConnecting = connectionWanted && current.replugRequired && cause !is EndCause.UserStop && !authNotTrusted
+        val orientationRestart = current.orientationRestart && connectionWanted && cause !is EndCause.UserStop
+        val keepConnecting = orientationRestart || (connectionWanted && current.replugRequired && cause !is EndCause.UserStop && !authNotTrusted)
         // 等切换时已经拔下够久：不用再等拔线重插。
-        val replugPending = current.replugRequired && !current.replugSatisfied && !authNotTrusted
+        val replugPending = !orientationRestart && current.replugRequired && !current.replugSatisfied && !authNotTrusted
         Log.i(
             TAG,
             "第 ${current.id} 次连接已收尾：$cause；" + when {
+                orientationRestart -> "屏幕方向变化，稍后自动重连"
                 authNotTrusted -> "手机要求免码回连但车机没有它的配对记录，要在手机上删除这台车机再重新配对"
                 !current.replugRequired -> "没有发过 carInfo"
                 replugPending -> "这次插入已经用过，要拔线等 5 秒再插"
@@ -874,9 +918,56 @@ class ConnectionController(context: Context) {
         if (!keepConnecting) {
             releaseForeground()
         } else if (!replugPending) {
-            beginAttempt()
+            if (orientationRestart) {
+                Log.i(TAG, "方向变化触发重连：等待 ${ORIENTATION_RESTART_DELAY_MS / 1000} 秒后重新开始")
+                handler.postDelayed({
+                    if (connectionWanted && attempt == null && !stoppedWhilePlugged) {
+                        beginAttempt()
+                    }
+                }, ORIENTATION_RESTART_DELAY_MS)
+            } else {
+                beginAttempt()
+            }
         }
         ensureGatePolling()
+    }
+
+    // ---------------------------------------------------------------- 方向变化自动重连
+
+    private fun checkOrientationChange() {
+        handler.post {
+            val current = attempt ?: return@post
+            if (current.finished || current.tearingDown || !connectionWanted) return@post
+            val wasPortrait = current.config.display.width < current.config.display.height
+            val nowPortrait = isDisplayPortrait()
+            if (wasPortrait != nowPortrait) {
+                Log.i(
+                    TAG,
+                    "检测到屏幕方向变化（${if (wasPortrait) "竖屏" else "横屏"} → ${if (nowPortrait) "竖屏" else "横屏"}），自动重连以刷新比例",
+                )
+                current.orientationRestart = true
+                current.replugRequired = false
+                current.replugSatisfied = true
+                connectionWanted = true
+                stoppedWhilePlugged = false
+                apply(ConnectionSignal.StopRequested)
+                teardown(current)
+            }
+        }
+    }
+
+    private fun isDisplayPortrait(): Boolean {
+        val wm = app.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        if (wm != null) {
+            val size = Point()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealSize(size)
+            if (size.x > 0 && size.y > 0 && size.x != size.y) {
+                return size.y > size.x
+            }
+        }
+        val metrics = app.resources.displayMetrics
+        return metrics.heightPixels > metrics.widthPixels
     }
 
     // ---------------------------------------------------------------- 拔线重插
@@ -1013,6 +1104,9 @@ class ConnectionController(context: Context) {
         private const val WATCH_SLICE_MS = 60_000L
 
         private const val FOREGROUND_FAILED = "前台服务启动失败"
+
+        /** 方向变化触发重连时，等手机彻底退出有线状态再重新发 carInfo。 */
+        private const val ORIENTATION_RESTART_DELAY_MS = 3_000L
 
         private val PRESENT_MODES = setOf(PhoneUsbMode.NORMAL, PhoneUsbMode.USB_DEBUGGING, PhoneUsbMode.NCM)
     }
