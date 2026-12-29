@@ -25,7 +25,11 @@ jobs:
           echo "sdk.dir=${ANDROID_HOME}" > local.properties
           ./gradlew assembleDebug
 
+      - name: Find APK files
+        run: find . -type f -name "*.apk"
+
       - uses: actions/upload-artifact@v4
         with:
           name: OpenHC-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: "**/build/outputs/apk/**/*.apk"
+          if-no-files-found: error
